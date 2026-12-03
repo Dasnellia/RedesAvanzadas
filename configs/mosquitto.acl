@@ -1,0 +1,18 @@
+# Permisos por tema
+# El sensor (y la pasarela de la quebrada) solo publica lecturas
+user sensor
+topic write huaicos/quebrada1
+topic write huaicos/quebrada2
+
+# Defensa Civil lee todo y solo escribe las confirmaciones de alerta
+user monitoreo
+topic read huaicos/#
+topic write huaicos/confirmaciones
+
+# El COE (mediciones del experimento) lee todo
+user coe
+topic read huaicos/#
+
+# Operadores de Defensa Civil (VLAN 31, detras del switch capa 3): solo leen
+user operador
+topic read huaicos/#

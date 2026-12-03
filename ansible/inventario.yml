@@ -1,0 +1,34 @@
+# Inventario del laboratorio: IP de gestion fijas (ver huaicos.clab.yml)
+all:
+  children:
+    nokia:
+      hosts:
+        r1: {ansible_host: 172.30.30.21}
+        r3: {ansible_host: 172.30.30.23}
+      vars:
+        ansible_connection: ansible.netcommon.httpapi
+        ansible_network_os: nokia.srlinux.srlinux
+        ansible_user: admin
+        ansible_password: NokiaSrl1!
+        ansible_httpapi_use_ssl: true
+        ansible_httpapi_validate_certs: false
+    arista:
+      hosts:
+        r2: {ansible_host: 172.30.30.22}
+        r4: {ansible_host: 172.30.30.24}
+      vars:
+        ansible_connection: ansible.netcommon.network_cli
+        ansible_network_os: arista.eos.eos
+        ansible_user: admin
+        ansible_password: admin
+        ansible_become: true
+        ansible_become_method: enable
+    cisco:
+      hosts:
+        sw1: {ansible_host: 172.30.30.31}
+        sw2: {ansible_host: 172.30.30.32}
+      vars:
+        ansible_connection: ansible.netcommon.network_cli
+        ansible_network_os: cisco.ios.ios
+        ansible_user: admin
+        ansible_password: admin

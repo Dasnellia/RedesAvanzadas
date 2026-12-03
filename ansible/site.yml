@@ -1,0 +1,254 @@
+# Operacion del laboratorio con un solo comando (desde la carpeta ansible/):
+#
+#   ansible-playbook site.yml                          # verifica la red y deja evidencia
+#   ansible-playbook site.yml --tags desplegar,verificar,iniciar
+#   ansible-playbook site.yml --tags experimentos -e reps=10   # corre las pruebas (~1 h)
+#
+# Etiquetas: desplegar, verificar, iniciar, experimentos (esta ultima solo si se pide).
+# El reporte queda en resultados/verificacion-<fecha>.md
+
+- name: Desplegar el laboratorio
+  hosts: localhost
+  gather_facts: false
+  tags: [desplegar, never]
+  vars:
+    lab: "{{ playbook_dir }}/.."
+  tasks:
+    - name: Containerlab deploy (recrea los 14 nodos)
+      ansible.builtin.command: containerlab deploy -t huaicos.clab.yml --reconfigure
+      args: {chdir: "{{ lab }}"}
+      changed_when: true
+
+    - name: Esperar a que los equipos acepten conexiones de gestion
+      ansible.builtin.wait_for:
+        host: "{{ hostvars[item].ansible_host }}"
+        port: "{{ 443 if item in groups['nokia'] else 22 }}"
+        timeout: 300
+      loop: "{{ groups['nokia'] + groups['arista'] + groups['cisco'] }}"
+
+    - name: Esperar a que SW3 (SONiC) termine su arranque.sh (1 a 2 min)
+      ansible.builtin.command: docker exec clab-huaicos-sw3 grep -q "SW3 listo" /var/log/arranque-sw3.log
+      register: sw3_listo
+      until: sw3_listo.rc == 0
+      retries: 60
+      delay: 5
+      changed_when: false
+
+    - name: Esperar a que OSPF converja de punta a punta (IPv4 e IPv6, pasando por SW3)
+      ansible.builtin.command: "docker exec clab-huaicos-{{ item.desde }} ping {{ item.a }} -c 1 -W 2"
+      loop:
+        - {desde: h1, a: "-4 192.168.20.10"}
+        - {desde: h1, a: "-6 2001:db8:20::10"}
+        - {desde: h4, a: "-4 192.168.20.10"}
+        - {desde: h4, a: "-6 2001:db8:20::10"}
+      register: conv
+      until: conv.rc == 0
+      retries: 60
+      delay: 5
+      changed_when: false
+
+    - name: Reaplicar el usuario SNMPv3 en los Arista (cEOS lo descarta del startup-config al arrancar)
+      ansible.builtin.shell: >
+        docker exec clab-huaicos-{{ item }} Cli -p 15 -c $'configure\nsnmp-server user zabbix ZABBIX v3 auth sha AuthHuaicos2026 priv aes PrivHuaicos2026\nend'
+      args: {executable: /bin/bash}
+      loop: [r2, r4]
+      changed_when: true
+
+- name: Verificar los routers Nokia (R1, R3)
+  hosts: nokia
+  gather_facts: false
+  tags: [verificar]
+  tasks:
+    - name: Vecinos OSPFv2 y OSPFv3
+      nokia.srlinux.cli:
+        commands:
+          - show network-instance default protocols ospf neighbor
+        output_format: text
+      register: ospf
+      until: (ospf.result[0] | string | regex_findall('full') | length) >= 4
+      retries: 20
+      delay: 6
+
+    - name: Guardar el resultado
+      ansible.builtin.set_fact:
+        evidencia: "{{ ospf.result[0] }}"
+        ok: "{{ (ospf.result[0] | string | regex_findall('full') | length) >= 4 }}"
+
+- name: Verificar los routers Arista (R2, R4)
+  hosts: arista
+  gather_facts: false
+  tags: [verificar]
+  tasks:
+    - name: OSPF, OSPFv3, VRRP y BFD
+      arista.eos.eos_command:
+        commands:
+          - show ip ospf neighbor
+          - show ipv6 ospf neighbor
+          - show vrrp brief
+          - show bfd peers
+      register: eos
+      until: (eos.stdout[0] | regex_findall('FULL') | length) >= 2
+      retries: 20
+      delay: 6
+
+    - name: Comprobar el rol VRRP esperado (R2 maestro, R4 respaldo)
+      ansible.builtin.assert:
+        that: >
+          (inventory_hostname == 'r2' and 'Master' in eos.stdout[2]) or
+          (inventory_hostname == 'r4' and 'Backup' in eos.stdout[2])
+        fail_msg: "VRRP no esta en el rol esperado en {{ inventory_hostname }}"
+
+    - name: Guardar el resultado
+      ansible.builtin.set_fact:
+        evidencia: "{{ eos.stdout | join('\n\n') }}"
+        ok: true
+
+- name: Verificar los switches Cisco (SW1 y SW2)
+  hosts: cisco
+  gather_facts: false
+  tags: [verificar]
+  tasks:
+    - name: VLAN y puertos
+      cisco.ios.ios_command:
+        commands:
+          - show vlan brief
+          - show interfaces status
+      register: ios
+
+    - name: Comprobar que la VLAN de la sede existe y tiene puertos
+      ansible.builtin.assert:
+        that: ios.stdout[0] is search('(^|\\n)(10|20)\\s+\\S+\\s+active\\s+Et')
+        fail_msg: "La VLAN de la sede no esta activa en {{ inventory_hostname }}"
+
+    - name: Guardar el resultado
+      ansible.builtin.set_fact:
+        evidencia: "{{ ios.stdout | join('\n\n') }}"
+        ok: true
+
+- name: Verificar el switch de capa 3 SONiC (SW3)
+  hosts: localhost
+  gather_facts: false
+  tags: [verificar]
+  tasks:
+    - name: OSPF, VLAN y ACL de SW3 (SONiC no trae SSH con clave conocida; se lee por docker exec)
+      ansible.builtin.command: "docker exec clab-huaicos-sw3 {{ item }}"
+      loop:
+        - vtysh -c "show ip ospf neighbor"
+        - vtysh -c "show ipv6 ospf6 neighbor"
+        - show vlan brief
+        - iptables -L OPERADORES -n
+      register: sonic
+      changed_when: false
+      until: sonic.rc == 0
+      retries: 30
+      delay: 5
+
+    - name: Comprobar OSPF Full con R3, las dos VLAN y la ACL
+      ansible.builtin.assert:
+        that:
+          - sonic.results[0].stdout is search('Full')
+          - sonic.results[1].stdout is search('Full')
+          - sonic.results[2].stdout is search('192.168.30.1/24')
+          - sonic.results[2].stdout is search('192.168.31.1/24')
+          - sonic.results[3].stdout is search('dpt:1883')
+        fail_msg: "SW3 (SONiC) no tiene OSPF, VLAN o ACL como se espera"
+
+- name: Conectividad de punta a punta y reporte
+  hosts: localhost
+  gather_facts: true
+  tags: [verificar]
+  vars:
+    lab: "{{ playbook_dir }}/.."
+    pruebas:
+      - {nombre: "Sensor a broker IPv4", desde: h1, a: "-4 192.168.20.10"}
+      - {nombre: "Sensor a broker IPv6", desde: h1, a: "-6 2001:db8:20::10"}
+      - {nombre: "Monitoreo a broker IPv4", desde: h3, a: "-4 192.168.20.10"}
+      - {nombre: "Monitoreo a broker IPv6", desde: h3, a: "-6 2001:db8:20::10"}
+      - {nombre: "Monitoreo a sensor IPv4", desde: h3, a: "-4 192.168.10.10"}
+      - {nombre: "Monitoreo a sensor IPv6", desde: h3, a: "-6 2001:db8:10::10"}
+      - {nombre: "Operador a broker IPv4 (pasa por SW3)", desde: h4, a: "-4 192.168.20.10"}
+      - {nombre: "Operador a broker IPv6 (pasa por SW3)", desde: h4, a: "-6 2001:db8:20::10"}
+      - {nombre: "Operador a monitoreo (entre VLAN en SW3)", desde: h4, a: "-4 192.168.30.10"}
+  tasks:
+    - name: Pings entre sedes
+      ansible.builtin.command: "docker exec clab-huaicos-{{ item.desde }} ping {{ item.a }} -c 3 -W 2 -q"
+      loop: "{{ pruebas }}"
+      register: pings
+      changed_when: false
+      failed_when: false
+
+    - name: Escribir el reporte de verificacion
+      ansible.builtin.copy:
+        dest: "{{ lab }}/resultados/verificacion-{{ ansible_date_time.date }}.md"
+        mode: "0644"
+        content: |
+          # Verificación del laboratorio ({{ ansible_date_time.date }} {{ ansible_date_time.time }})
+
+          Generado por `ansible-playbook site.yml`.
+
+          ## Resumen
+
+          | Equipo | Resultado |
+          |---|---|
+          {% for h in groups['nokia'] + groups['arista'] + groups['cisco'] %}
+          | {{ h }} | {{ 'OK' if hostvars[h].ok | default(false) else 'FALLA' }} |
+          {% endfor %}
+          | sw3 (SONiC, capa 3) | {{ 'OK' if sonic is defined else 'FALLA' }} |
+
+          | Prueba de conectividad | Resultado |
+          |---|---|
+          {% for p in pings.results %}
+          | {{ p.item.nombre }} | {{ 'OK' if p.rc == 0 else 'FALLA' }} |
+          {% endfor %}
+
+          ## Salidas de los equipos
+          {% for h in groups['nokia'] + groups['arista'] + groups['cisco'] %}
+
+          ### {{ h }}
+
+          ```
+          {{ hostvars[h].evidencia | default('sin datos') }}
+          ```
+          {% endfor %}
+
+    - name: Fallar si algo no responde
+      ansible.builtin.assert:
+        that:
+          - pings.results | selectattr('rc', 'ne', 0) | list | length == 0
+        fail_msg: "Hay pruebas de conectividad que fallaron: ver el reporte"
+        success_msg: "Red verificada. Reporte en resultados/verificacion-{{ ansible_date_time.date }}.md"
+
+- name: Arrancar la aplicacion y el monitoreo
+  hosts: localhost
+  gather_facts: false
+  tags: [iniciar, never]
+  vars:
+    lab: "{{ playbook_dir }}/.."
+  tasks:
+    - name: Latencia del satelite y sensor
+      ansible.builtin.command: ./scripts/iniciar.sh
+      args: {chdir: "{{ lab }}"}
+      changed_when: true
+
+    - name: Configurar Zabbix (equipos, sensor, alertas y tablero)
+      ansible.builtin.command: python3 scripts/zabbix_config.py
+      args: {chdir: "{{ lab }}"}
+      changed_when: true
+
+- name: Correr los experimentos y la estadistica
+  hosts: localhost
+  gather_facts: false
+  tags: [experimentos, never]
+  vars:
+    lab: "{{ playbook_dir }}/.."
+    reps: 10
+  tasks:
+    - name: Experimentos ({{ reps }} corridas por escenario)
+      ansible.builtin.command: "python3 scripts/experimentos.py {{ reps }}"
+      args: {chdir: "{{ lab }}"}
+      changed_when: true
+
+    - name: Estadistica y grafico
+      ansible.builtin.command: python3 scripts/estadistica.py
+      args: {chdir: "{{ lab }}"}
+      changed_when: true
